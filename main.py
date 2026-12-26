@@ -53,6 +53,8 @@ _state = {
     "recent": [],              # 20 lần dự đoán gần nhất: 1 đúng, 0 sai
     "last_result": None,
     "last_prediction": None,
+    "last_reason": "",
+    "picks": [],               # các dự đoán đã gửi gần đây, cũ -> mới
     "last_source": None,
     "subscribers": set(),
     "poll_count": 0,
@@ -60,7 +62,7 @@ _state = {
 }
 SAVED_KEYS = (
     "seen", "last_result", "last_prediction", "subscribers",
-    "history", "history_ts", "round_no", "round_code", "wins", "losses", "recent",
+    "history", "history_ts", "picks", "last_reason", "round_no", "round_code", "wins", "losses", "recent",
 )
 HISTORY_LIMIT = 500
 # Xác suất thật của Baccarat (8 bộ bài), không đổi theo cầu
@@ -171,7 +173,9 @@ def rate_line():
 
 def build_message(source, check_line=""):
     seq = _state["history"]
-    pred, reason = soicau.predict(seq)
+    pred, reason = _state["last_prediction"], _state["last_reason"]
+    if not pred or not reason:
+        pred, reason = soicau.predict(seq, _state["picks"])
     code = f" ({_state['round_code']})" if _state["round_code"] else ""
     return (
         f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
@@ -261,7 +265,9 @@ async def process_rounds(app, rounds, source):
                 f"📊 Dự đoán trước: <b>{last_pred}</b> → "
                 f"Kết quả: <b>{latest}</b> → {verdict}\n"
             )
-        _state["last_prediction"] = soicau.predict(_state["history"])[0]
+        pred, reason = soicau.predict(_state["history"], _state["picks"])
+        _state["last_prediction"], _state["last_reason"] = pred, reason
+        _state["picks"] = (_state["picks"] + [pred])[-10:]
         _state["last_result"] = latest
         msg = build_message(source, check_line)
         save_state()   # ghi trước khi gửi để khởi động lại không gửi trùng
