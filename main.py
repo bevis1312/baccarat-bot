@@ -8,7 +8,6 @@ Bot theo dõi Speed Baccarat A.
 """
 import os
 import json
-import re
 import time
 import asyncio
 import logging
@@ -18,6 +17,8 @@ import aiohttp
 from telegram import Update
 from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes
+
+import soicau
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -148,50 +149,6 @@ def new_session():
     )
 
 
-# ================== PREDICT ==================
-def predict_next(seq):
-    """Soi cầu trên các ván B/P (bỏ qua hòa). Trả về (cửa dự đoán, lý do)."""
-    road = "".join(r for r in seq if r != "T")
-    if not road:
-        return "B", "Chưa có dữ liệu, chọn cửa Banker"
-    last = road[-1]
-    other = "P" if last == "B" else "B"
-    runs = [len(m.group()) for m in re.finditer(r"B+|P+", road)]
-    cur = runs[-1]
-    prev = runs[-2] if len(runs) > 1 else 0
-
-    if prev == 3 and cur <= 3 and runs[-3:-2] == [3]:
-        if cur < 3:
-            return last, f"Cầu 3-3: nhịp {last} mới {cur}/3, đánh tiếp {last}"
-        return other, f"Cầu 3-3: {last} đủ 3, đổi sang {other}"
-    if cur >= 3:
-        return last, f"Cầu bệt: {last} ra {cur} ván liền, theo bệt"
-    if len(runs) >= 4 and runs[-4:] == [1, 1, 1, 1]:
-        return other, f"Cầu 1-1: B/P đang đảo liên tục, đánh {other}"
-    if len(runs) >= 3 and prev == 2 and runs[-3] == 2:
-        if cur == 1:
-            return last, f"Cầu 2-2: {last} mới 1/2, đánh tiếp {last}"
-        return other, f"Cầu 2-2: {last} đủ 2, đổi sang {other}"
-
-    # Thống kê mẫu: trong lịch sử, sau đoạn giống hiện tại thì ra gì
-    for size in (3, 2, 1):
-        if len(road) <= size:
-            continue
-        tail = road[-size:]
-        after = [road[i + size] for i in range(len(road) - size) if road[i:i + size] == tail]
-        b, p = after.count("B"), after.count("P")
-        if len(after) >= 4 and b != p:
-            pick = "B" if b > p else "P"
-            return pick, f"Thống kê: sau mẫu {tail} đã ra B {b} lần, P {p} lần"
-
-    window = road[-20:]
-    b, p = window.count("B"), window.count("P")
-    if b != p:
-        pick = "B" if b > p else "P"
-        return pick, f"Nghiêng cầu: {len(window)} ván gần đây B {b}, P {p}"
-    return other, f"Cầu cân bằng, đánh đảo sang {other}"
-
-
 # ================== MESSAGE ==================
 def add_history(ts, code):
     if ts - _state["history_ts"] > CATCHUP_WINDOW:
@@ -214,7 +171,7 @@ def rate_line():
 
 def build_message(source, check_line=""):
     seq = _state["history"]
-    pred, reason = predict_next(seq)
+    pred, reason = soicau.predict(seq)
     code = f" ({_state['round_code']})" if _state["round_code"] else ""
     return (
         f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
@@ -304,7 +261,7 @@ async def process_rounds(app, rounds, source):
                 f"📊 Dự đoán trước: <b>{last_pred}</b> → "
                 f"Kết quả: <b>{latest}</b> → {verdict}\n"
             )
-        _state["last_prediction"] = predict_next(_state["history"])[0]
+        _state["last_prediction"] = soicau.predict(_state["history"])[0]
         _state["last_result"] = latest
         msg = build_message(source, check_line)
         save_state()   # ghi trước khi gửi để khởi động lại không gửi trùng
@@ -344,6 +301,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/subscribe — Bật thông báo tự động\n"
         "/unsubscribe — Tắt thông báo\n"
         "/predict — Dự đoán thủ công\n"
+        "/congthuc — Xem phiếu từng công thức soi cầu\n"
         "/status — Xem trạng thái\n"
         "/debug — Kiểm tra nguồn dữ liệu\n\n"
         f"Chat ID: <code>{update.effective_chat.id}</code>",
@@ -371,6 +329,24 @@ async def cmd_predict(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Không có dữ liệu.")
         return
     await update.message.reply_text(build_message(_state["last_source"]), parse_mode="HTML")
+
+
+async def cmd_formulas(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    votes = soicau.analyse(_state["history"])
+    if not votes:
+        await update.message.reply_text("Không có dữ liệu.")
+        return
+    lines = [
+        f"{name}: <b>{pick or '—'}</b>"
+        + (f"  (đúng {hit}/{total} = {hit / total * 100:.0f}%)" if total else "")
+        for name, pick, hit, total in votes
+    ]
+    await update.message.reply_text(
+        f"🧮 <b>Công thức soi cầu cho ván #{_state['round_no'] + 1}</b>\n"
+        + "\n".join(lines)
+        + f"\n\n— là chưa có tín hiệu. Điểm tính trên {soicau.WEIGHT_WINDOW} ván gần nhất.",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -434,6 +410,7 @@ def main():
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe))
     app.add_handler(CommandHandler("predict", cmd_predict))
+    app.add_handler(CommandHandler("congthuc", cmd_formulas))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_error_handler(on_error)
