@@ -1,9 +1,6 @@
 # -*- coding: utf-8 -*-
-"""
-Baccarat Telegram Bot — chạy trên Railway (polling mode).
-Không cần proxy, không cần Worker, không cần webhook.
-"""
 import re
+import asyncio
 import logging
 from collections import Counter, defaultdict
 
@@ -19,10 +16,10 @@ logging.basicConfig(
 )
 log = logging.getLogger("baccarat-bot")
 
-# ================== CẤU HÌNH ==================
 TOKEN = "9040090666:AAFkDtaDoSVO_g-jNQgpQNdImcIe7ML5UJ8"
 JINA = "https://r.jina.ai/"
 
+# Slug thử theo thứ tự: ioscout -> trackrounds
 HTML_SOURCES = [
     ("ioscout.io",      "https://ioscout.io/{slug}/"),
     ("trackrounds.com", "https://trackrounds.com/{slug}/"),
@@ -36,18 +33,28 @@ TABLES = {
     "dragon-tiger":           "Dragon Tiger",
 }
 
-USER_TABLES: dict[int, str] = {}  # lưu trong RAM, không cần file
+USER_TABLES: dict[int, str] = {}
+BUSY_USERS: set[int] = set()      # chống bấm trùng
+SEEN_UPDATES: set[int] = set()    # chống xử lý lặp update_id
 
 RESULTS = ["B", "P", "T"]
 EXPECTED = {"B": 0.4586, "P": 0.4462, "T": 0.0952}
 
 
-# ================== LẤY DỮ LIỆU QUA JINA ==================
-async def jina_get(target_url: str) -> str:
+# ================== LẤY DỮ LIỆU ==================
+async def jina_get_rgrid(target_url: str) -> str:
+    """
+    Gọi Jina Reader ở chế độ HTML, không cache, chỉ lấy khối .rgrid
+    (Last 100 rounds / bead plate của đúng bàn).
+    """
     headers = {
         "Accept": "*/*",
         "X-User-Agent": "bot",
-        "X-Return-Format": "text",
+        "X-Return-Format": "html",
+        "X-No-Cache": "true",
+        "X-Target-Selector": ".rgrid",
+        "X-Wait-For-Selector": ".rgrid",
+        "X-Timeout": "25",
     }
     timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as s:
@@ -56,31 +63,30 @@ async def jina_get(target_url: str) -> str:
             return await r.text()
 
 
-def parse_results(text: str):
+def parse_rgrid_html(html: str):
+    """
+    Trích xuất chuỗi B/P/T CHỈ từ khối .rgrid.
+    Yêu cầu thấy đúng các thẻ alt="Player|Banker|Tie".
+    """
     mapping = {"Banker": "B", "Player": "P", "Tie": "T"}
-    seq, latest = [], None
 
-    m = re.search(r'<div class="rgrid"[^>]*>(.*?)</div>', text, re.S)
-    if m:
-        raw = re.findall(r'alt="(Player|Banker|Tie)"', m.group(1))
-        if raw:
-            latest = mapping[raw[0]]
-            seq = [mapping[x] for x in raw][::-1]
+    # Tìm khối rgrid (có thể Jina trả về div rgrid hoặc chỉ nội dung bên trong)
+    m = re.search(r'<div[^>]*class="[^"]*rgrid[^"]*"[^>]*>(.*?)</div>', html, re.S)
+    block = m.group(1) if m else html
 
-    if not seq:
-        m2 = re.search(r"([BPT]{20,})", text)
-        if m2:
-            seq = list(m2.group(1))
-            latest = seq[-1]
+    raw = re.findall(r'alt="(Player|Banker|Tie)"', block)
+    if not raw:
+        # Thử thuộc tính khác nếu trang đổi cấu trúc
+        raw = re.findall(r'"(Player|Banker|Tie)"', block)
 
-    if not seq:
-        tokens = re.findall(r"(?<![A-Za-z])([BPT])(?![A-Za-z])", text)
-        if len(tokens) >= 20:
-            seq = tokens
-            latest = seq[-1]
+    if len(raw) < 10:
+        raise ValueError(
+            f"Không tìm thấy đủ kết quả trong .rgrid (chỉ thấy {len(raw)} kết quả)."
+        )
 
-    if not seq:
-        raise ValueError("Không trích xuất được kết quả từ nội dung trả về.")
+    # Phần tử đầu tiên trong rgrid = ván mới nhất -> đảo lại cho mới nhất ở cuối
+    seq = [mapping[x] for x in raw][::-1]
+    latest = seq[-1]
     return seq, latest
 
 
@@ -89,13 +95,13 @@ async def get_table_history(slug: str):
     for name, tmpl in HTML_SOURCES:
         url = tmpl.format(slug=slug)
         try:
-            content = await jina_get(url)
-            seq, latest = parse_results(content)
+            html = await jina_get_rgrid(url)
+            seq, latest = parse_rgrid_html(html)
             if seq:
                 return seq, latest, name
         except Exception as e:
             errors.append(f"{name}: {e}")
-    raise RuntimeError("Tất cả nguồn lỗi: " + " | ".join(errors))
+    raise RuntimeError("Không lấy được dữ liệu: " + " | ".join(errors))
 
 
 # ================== ANALYZER ==================
@@ -227,7 +233,8 @@ def format_prediction(slug, seq, latest, p, source):
     streak = p["details"]["streak"]
     return (
         f"🎰 <b>{name}</b>  <i>(nguồn: {source})</i>\n"
-        f"Kết quả mới nhất: <b>{latest or '?'}</b>\n"
+        f"Tổng số ván lấy được: <b>{len(seq)}</b>\n"
+        f"Kết quả mới nhất: <b>{latest}</b>\n"
         f"20 ván gần nhất: <code>{last20}</code>\n\n"
         f"🎯 <b>Dự đoán ván tới: {p['prediction']}</b>\n"
         f"Độ tin cậy: <b>{p['confidence'] * 100:.1f}%</b>\n\n"
@@ -241,7 +248,7 @@ def format_prediction(slug, seq, latest, p, source):
     )
 
 
-# ================== BOT HANDLERS ==================
+# ================== HANDLERS ==================
 HELP = (
     "🎰 <b>Bot dự đoán Baccarat</b>\n\n"
     "/chonban — Chọn bàn\n"
@@ -268,11 +275,6 @@ async def cmd_choose(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def do_predict(chat_id, ctx: ContextTypes.DEFAULT_TYPE, slug: str):
     try:
         seq, latest, source = await get_table_history(slug)
-        if len(seq) < 20:
-            await ctx.bot.send_message(
-                chat_id, f"Bàn mới có {len(seq)} ván — cần ≥20 ván."
-            )
-            return
         analyzer = BaccaratAnalyzer(seq)
         pred = analyzer.predict(window=min(300, len(seq)))
         await ctx.bot.send_message(
@@ -283,32 +285,57 @@ async def do_predict(chat_id, ctx: ContextTypes.DEFAULT_TYPE, slug: str):
     except Exception as e:
         log.exception("do_predict error")
         safe = str(e).replace("<", "&lt;").replace(">", "&gt;")
-        await ctx.bot.send_message(chat_id, f"❌ Lỗi: <code>{safe}</code>",
-                                   parse_mode="HTML")
+        await ctx.bot.send_message(
+            chat_id,
+            f"❌ Không lấy được dữ liệu bàn <b>{TABLES.get(slug, slug)}</b>.\n"
+            f"Chi tiết: <code>{safe}</code>",
+            parse_mode="HTML",
+        )
 
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
+    user_id = q.from_user.id
     data = q.data or ""
+
+    if user_id in BUSY_USERS:
+        await q.answer("⏳ Đang xử lý bàn trước, vui lòng đợi...", show_alert=False)
+        return
+
+    await q.answer()
+
     if not data.startswith("table:"):
         return
     slug = data.split(":", 1)[1]
     if slug not in TABLES:
         return
 
-    USER_TABLES[q.from_user.id] = slug
-    await q.edit_message_text(f"⏳ Đang lấy dữ liệu bàn <b>{TABLES[slug]}</b>...",
-                              parse_mode="HTML")
-    await do_predict(q.message.chat_id, ctx, slug)
+    USER_TABLES[user_id] = slug
+    BUSY_USERS.add(user_id)
+    try:
+        await q.edit_message_text(
+            f"⏳ Đang lấy dữ liệu mới nhất của bàn <b>{TABLES[slug]}</b>...",
+            parse_mode="HTML",
+        )
+        await do_predict(q.message.chat_id, ctx, slug)
+    finally:
+        BUSY_USERS.discard(user_id)
 
 
 async def cmd_predict(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    slug = USER_TABLES.get(update.effective_user.id)
+    user_id = update.effective_user.id
+    if user_id in BUSY_USERS:
+        await update.message.reply_text("⏳ Đang xử lý, vui lòng đợi...")
+        return
+    slug = USER_TABLES.get(user_id)
     if not slug:
         await update.message.reply_text("Chưa chọn bàn. Dùng /chonban.")
         return
-    await do_predict(update.effective_chat.id, ctx, slug)
+    BUSY_USERS.add(user_id)
+    try:
+        await do_predict(update.effective_chat.id, ctx, slug)
+    finally:
+        BUSY_USERS.discard(user_id)
 
 
 async def cmd_result(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -321,12 +348,14 @@ async def cmd_result(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         last20 = "".join(seq[-20:])
         await update.message.reply_text(
             f"🎰 <b>{TABLES[slug]}</b> ({source})\n"
-            f"Mới nhất: <b>{latest or '?'}</b>\n"
+            f"Tổng số ván: <b>{len(seq)}</b>\n"
+            f"Mới nhất: <b>{latest}</b>\n"
             f"20 ván: <code>{last20}</code>",
             parse_mode="HTML",
         )
     except Exception as e:
-        await update.message.reply_text(f"❌ Lỗi: {e}")
+        safe = str(e).replace("<", "&lt;").replace(">", "&gt;")
+        await update.message.reply_text(f"❌ Lỗi: <code>{safe}</code>", parse_mode="HTML")
 
 
 async def cmd_table(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -342,6 +371,7 @@ async def cmd_table(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ================== MAIN ==================
 def main():
     app = Application.builder().token(TOKEN).build()
+
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("chonban", cmd_choose))
@@ -349,8 +379,13 @@ def main():
     app.add_handler(CommandHandler("ketqua", cmd_result))
     app.add_handler(CommandHandler("ban", cmd_table))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^table:"))
-    log.info("Bot đang chạy trên Railway...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+    log.info("Bot đang chạy trên Railway (đã bỏ qua tin nhắn cũ)...")
+    # drop_pending_updates=True: xóa sạch hàng đợi tin nhắn cũ
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
 
 
 if __name__ == "__main__":
