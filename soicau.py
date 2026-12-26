@@ -4,12 +4,14 @@ Bộ công thức soi cầu Baccarat.
 
 Mỗi công thức nhận chuỗi B/P (đã bỏ hòa) và trả về "B", "P" hoặc None (không có tín hiệu).
 predict() cho tất cả công thức bỏ phiếu; công thức nào đoán đúng nhiều trong các ván
-gần đây thì phiếu nặng hơn.
+gần đây thì phiếu nặng hơn. Không công thức nào đếm cửa nào ra nhiều hơn, và một cửa
+không được giữ quá MAX_HOLD ván nếu cầu không bệt.
 """
 import re
 from functools import lru_cache
 
-WEIGHT_WINDOW = 40      # số ván gần nhất dùng để chấm điểm từng công thức
+WEIGHT_WINDOW = 20      # số ván gần nhất dùng để chấm điểm từng công thức
+MAX_HOLD = 3            # số ván liền tối đa giữ một cửa khi không có bệt
 
 
 def other(side):
@@ -85,6 +87,30 @@ def cockroach(road):
     return ask_road(road, 3)
 
 
+def road_nhip(offset, pattern):
+    """Soi nhịp (1-1, 2-2, bệt...) ngay trên màu của bảng cầu phụ rồi hỏi đường."""
+    color_formula = cau_nhip(pattern) if pattern else cau_bet
+
+    def formula(road):
+        marks = derived_road(road, offset).replace("R", "B").replace("X", "P")
+        color = color_formula(marks) if marks else None
+        if not color:
+            return None
+        color = "R" if color == "B" else "X"
+        fits = [
+            side for side in "BP"
+            if len(new := derived_road(road + side, offset)) > len(marks) and new[-1] == color
+        ]
+        return fits[0] if len(fits) == 1 else None
+    return formula
+
+
+def ba_bang(road):
+    """Ba bảng phụ cùng chỉ một cửa (ít nhất 2 bảng, không bảng nào ngược)."""
+    picks = [p for p in (big_eye(road), small_road(road), cockroach(road)) if p]
+    return picks[0] if len(picks) >= 2 and len(set(picks)) == 1 else None
+
+
 # ================== CẦU TRÊN BIG ROAD ==================
 def cau_bet(road):
     runs = columns(road)
@@ -126,28 +152,84 @@ def cau_lap_cot(road):
     return other(road[-1]) if lengths[-1] == lengths[-3] else None
 
 
-# ================== THỐNG KÊ ==================
+# ================== MẪU LẶP ==================
 def mau(size):
-    """Sau đoạn `size` ván giống hiện tại, trong lịch sử cửa nào ra nhiều hơn."""
+    """Lần gần nhất có đoạn `size` ván giống hiện tại, sau đó ra gì thì đánh nấy."""
     def formula(road):
         if len(road) <= size:
             return None
-        tail = road[-size:]
-        after = [road[i + size] for i in range(len(road) - size) if road[i:i + size] == tail]
-        b, p = after.count("B"), after.count("P")
-        if len(after) < 3 or b == p:
-            return None
-        return "B" if b > p else "P"
+        at = road.rfind(road[-size:], 0, len(road) - 1)
+        return road[at + size] if at >= 0 else None
     return formula
 
 
-def nghieng(window):
+def chu_ky(period):
+    """Cầu chu kỳ: các ván gần đây lặp lại đúng sau `period` ván (cầu ngang trên bảng hạt)."""
     def formula(road):
-        part = road[-window:]
-        b, p = part.count("B"), part.count("P")
-        if len(part) < window or b == p:
+        check = max(4, period)
+        if len(road) < check + period:
             return None
-        return "B" if b > p else "P"
+        if road[-check:] != road[-check - period:-period]:
+            return None
+        return road[-period]
+    return formula
+
+
+def doi_xung(half):
+    """Cầu gương: đoạn mới đang soi ngược lại đoạn ngay trước."""
+    def formula(road):
+        # đã có `half` ván trước gương và half-1 ván sau gương
+        if len(road) < 2 * half - 1:
+            return None
+        part = road[-(2 * half - 1):]
+        before, after = part[:half], part[half:]
+        if len(set(before)) == 1 or before[1:][::-1] != after:
+            return None
+        return before[0]
+    return formula
+
+
+def cau_nghieng_cot(side):
+    """Cầu nghiêng: cửa `side` ra cặp/bệt, cửa kia chỉ ra đơn."""
+    def formula(road):
+        runs = columns(road)
+        if len(runs) < 6:
+            return None
+        done = runs[-6:-1]
+        mine = [len(c) for c in done if c[0] == side]
+        theirs = [len(c) for c in done if c[0] != side]
+        if not (min(mine) >= 2 and max(theirs) == 1):
+            return None
+        if road[-1] == side:
+            return side if len(runs[-1]) < 2 else other(side)
+        return side
+    return formula
+
+
+def cau_tang_dan(step):
+    """Cầu bậc thang: độ dài cột tăng (+1) hoặc giảm (-1) đều."""
+    def formula(road):
+        lengths = [len(c) for c in columns(road)]
+        if len(lengths) < 4:
+            return None
+        a, b, c, cur = lengths[-4:]
+        target = c + step
+        if b - a != step or c - b != step or target < 1 or cur > target:
+            return None
+        return road[-1] if cur < target else other(road[-1])
+    return formula
+
+
+def lap_cot_cach(gap):
+    """Cột hiện tại đi giống cột cách nó `gap` cột."""
+    def formula(road):
+        lengths = [len(c) for c in columns(road)]
+        if len(lengths) < 2 * gap + 1 or lengths[-gap - 1] != lengths[-2 * gap - 1]:
+            return None
+        cur, target = lengths[-1], lengths[-gap - 1]
+        if cur > target:
+            return None
+        return road[-1] if cur < target else other(road[-1])
     return formula
 
 
@@ -155,21 +237,28 @@ FORMULAS = [
     ("Big Eye Boy", big_eye),
     ("Small Road", small_road),
     ("Cockroach Road", cockroach),
+    ("3 bảng phụ đồng thuận", ba_bang),
+    *[
+        (f"{board} nhịp {label}", road_nhip(offset, pattern))
+        for offset, board in ((1, "Big Eye"), (2, "Small"), (3, "Cockroach"))
+        for label, pattern in (("bệt", None), ("1-1", (1,)), ("2-2", (2,)), ("1-2", (1, 2)))
+    ],
     ("Cầu bệt", cau_bet),
     ("Bẻ bệt", cau_be_bet),
-    ("Cầu 1-1", cau_nhip((1,))),
-    ("Cầu 2-2", cau_nhip((2,))),
-    ("Cầu 3-3", cau_nhip((3,))),
-    ("Cầu 1-2", cau_nhip((1, 2))),
-    ("Cầu 1-3", cau_nhip((1, 3))),
-    ("Cầu 2-3", cau_nhip((2, 3))),
+    *[
+        ("Cầu " + "-".join(map(str, p)), cau_nhip(p))
+        for p in ((1,), (2,), (3,), (4,), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
+                  (1, 1, 2), (1, 2, 2), (1, 1, 3), (1, 3, 3), (1, 2, 3), (2, 2, 3))
+    ],
+    ("Cầu nghiêng B", cau_nghieng_cot("B")),
+    ("Cầu nghiêng P", cau_nghieng_cot("P")),
+    ("Bậc thang tăng", cau_tang_dan(1)),
+    ("Bậc thang giảm", cau_tang_dan(-1)),
     ("Cầu lặp cột", cau_lap_cot),
-    ("Mẫu 2 ván", mau(2)),
-    ("Mẫu 3 ván", mau(3)),
-    ("Mẫu 4 ván", mau(4)),
-    ("Mẫu 5 ván", mau(5)),
-    ("Nghiêng 10 ván", nghieng(10)),
-    ("Nghiêng 30 ván", nghieng(30)),
+    *[(f"Lặp cột cách {g}", lap_cot_cach(g)) for g in (3, 4)],
+    *[(f"Gương {h}", doi_xung(h)) for h in (3, 4, 5)],
+    *[(f"Chu kỳ {p}", chu_ky(p)) for p in range(2, 13)],
+    *[(f"Mẫu {n} ván", mau(n)) for n in range(2, 8)],
 ]
 
 
@@ -201,11 +290,24 @@ def analyse(seq):
     ]
 
 
-def predict(seq):
+def should_switch(road, pick, picks):
+    """Lý do phải bỏ `pick`, hoặc None. `picks` là các dự đoán đã gửi, cũ -> mới."""
+    if len(columns(road)[-1]) >= 3 and road[-1] == pick:
+        return None                       # đang bệt đúng cửa này thì được theo
+    if picks[-MAX_HOLD:] == [pick] * MAX_HOLD:
+        return f"đã giữ {pick} {MAX_HOLD} ván mà cầu không bệt"
+    if picks[-2:] == [pick] * 2 and road.endswith(other(pick) * 2):
+        return f"giữ {pick} 2 ván nhưng {other(pick)} đang ra"
+    return None
+
+
+def predict(seq, picks=()):
     """Trả về (cửa dự đoán, lý do)."""
+    road = "".join(r for r in seq if r != "T")
     votes = [v for v in analyse(seq) if v[1]]
     if not votes:
-        return "B", "Chưa đủ dữ liệu soi cầu, chọn cửa Banker"
+        pick = other(road[-1]) if road else "B"
+        return pick, "Chưa đủ dữ liệu soi cầu"
     power = {"B": 0.0, "P": 0.0}
     backers = {"B": [], "P": []}
     for name, pick, hit, total in votes:
@@ -213,13 +315,18 @@ def predict(seq):
         weight = max(rate - 0.4, 0.02) ** 2        # công thức đang đúng nặng phiếu hơn hẳn
         power[pick] += weight
         backers[pick].append((weight, name, hit, total))
-    pick = "B" if power["B"] >= power["P"] else "P"
+    if power["B"] == power["P"]:
+        pick = other(road[-1])
+    else:
+        pick = "B" if power["B"] > power["P"] else "P"
+    switch = should_switch(road, pick, list(picks))
+    if switch:
+        pick = other(pick)
     best = ", ".join(
         f"{name} (đúng {hit}/{total})" if total else name
         for _, name, hit, total in sorted(backers[pick], reverse=True)[:3]
     )
-    share = power[pick] / (power["B"] + power["P"]) * 100
-    return pick, (
-        f"{len(backers['B'])} công thức chọn B, {len(backers['P'])} chọn P; "
-        f"phe {pick} chiếm {share:.0f}% điểm. Mạnh nhất: {best}"
-    )
+    reason = f"{len(backers['B'])} công thức chọn B, {len(backers['P'])} chọn P"
+    if switch:
+        reason = f"Đổi sang {pick} vì {switch}. {reason}"
+    return pick, reason + (f". Mạnh nhất phe {pick}: {best}" if best else "")
