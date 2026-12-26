@@ -1,41 +1,48 @@
 # -*- coding: utf-8 -*-
 """
 Bot theo dõi Speed Baccarat A.
-- Fetch trực tiếp ioscout.io qua curl_cffi (vượt Cloudflare), fallback Jina.
-- Poll 5s/lần, phát hiện ván mới, gửi thông báo ngay.
+- Nguồn chính: API JSON của CasinoScores (kết quả có sau ~1s, không cần parse HTML).
+- Dự phòng: API JSON của ioscout.io (chậm hơn, chỉ dùng khi nguồn chính lỗi liên tục).
+- Nhận diện ván bằng thời điểm kết thúc ván nên không gửi trùng, và gửi bù ván bị lỡ.
 - Đối chiếu dự đoán trước (ĐÚNG/SAI) + dự đoán ván tiếp.
 """
 import os
-import re
+import json
+import time
 import asyncio
 import logging
+from datetime import datetime, timezone
 
 import aiohttp
 from telegram import Update
+from telegram.error import Forbidden, NetworkError, RetryAfter, TimedOut
 from telegram.ext import Application, CommandHandler, ContextTypes
-
-try:
-    from curl_cffi.requests import AsyncSession as CurlAsyncSession
-    HAS_CURL = True
-except ImportError:
-    HAS_CURL = False
-    CurlAsyncSession = None
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx ghi cả URL có chứa token Telegram vào log
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("baccarat-bot")
 
-TOKEN = "9040090666:AAFkDtaDoSVO_g-jNQgpQNdImcIe7ML5UJ8"
-JINA = "https://r.jina.ai/"
-TARGET_URL = "https://ioscout.io/speed-baccarat-a/"
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or "9040090666:AAFkDtaDoSVO_g-jNQgpQNdImcIe7ML5UJ8"
 TABLE_NAME = "Speed Baccarat A"
+PRIMARY_URL = (
+    "https://api.casinoscores.com/svc-evolution-game-events/api/speedbaccarata"
+    "?page=0&size=30&sort=data.settledAt,desc"
+)
+FALLBACK_URL = "https://ioscout.io/api/live.php?game=speed-baccarat-a"
 
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "5"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2"))
+FETCH_TIMEOUT = 4          # giây
+CATCHUP_WINDOW = 600       # chỉ gửi bù các ván trong 10 phút gần nhất
+STATE_DIR = os.getenv("STATE_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "."
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
 
 _state = {
-    "last_sig": None,          # signature 20 ván cuối để phát hiện ván mới
+    "seen": [],                # thời điểm (epoch giây) các ván đã xử lý
+    "history": [],             # "B"/"P"/"T", cũ -> mới
     "last_result": None,
     "last_prediction": None,
     "last_source": None,
@@ -43,97 +50,88 @@ _state = {
     "poll_count": 0,
     "total_bytes": 0,
 }
-
-_curl_session = None
-
-
-# ================== FETCH ==================
-async def _get_curl_session():
-    global _curl_session
-    if _curl_session is None and HAS_CURL:
-        _curl_session = CurlAsyncSession(impersonate="chrome110")
-    return _curl_session
+SAVED_KEYS = ("seen", "last_result", "last_prediction", "subscribers")
 
 
-async def fetch_direct(url: str):
-    """Gọi trực tiếp ioscout.io qua curl_cffi."""
-    if not HAS_CURL:
-        raise RuntimeError("curl_cffi chưa cài")
-    s = await _get_curl_session()
-    r = await s.get(url, timeout=15)
-    if r.status_code != 200:
-        raise RuntimeError(f"HTTP {r.status_code}")
-    html = r.text
-    size = len(html.encode("utf-8", errors="ignore"))
-    return html, size
-
-
-async def fetch_jina(url: str):
-    """Fallback qua Jina Reader."""
-    headers = {
-        "Accept": "*/*",
-        "X-User-Agent": "bot",
-        "X-Return-Format": "text",
-        "X-No-Cache": "true",
-    }
-    timeout = aiohttp.ClientTimeout(total=45)
-    async with aiohttp.ClientSession(timeout=timeout) as s:
-        async with s.get(JINA + url, headers=headers) as r:
-            r.raise_for_status()
-            text = await r.text()
-            return text, len(text)
-
-
-# ================== PARSE ==================
-def parse_bead_plate(text: str):
-    """
-    Parse chuỗi B/P/T từ HTML ioscout hoặc text Jina.
-    Ưu tiên khối .rgrid nếu có.
-    """
-    alt_map = {"Banker": "B", "Player": "P", "Tie": "T"}
-    cls_map = {"banker": "B", "player": "P", "tie": "T"}
-
-    # 1. Ưu tiên khối rgrid (chỉ lấy kết quả trong bảng bead plate)
-    m = re.search(r'<div[^>]*class="[^"]*rgrid[^"]*"[^>]*>(.*?)</div>', text, re.S)
-    if m:
-        block = m.group(1)
-        raw = re.findall(r'alt="(Player|Banker|Tie)"', block)
-        if len(raw) >= 10:
-            return [alt_map[x] for x in raw][::-1]
-        raw = re.findall(r'class="[^"]*?\b(player|banker|tie)\b[^"]*"', block, re.I)
-        if len(raw) >= 10:
-            return [cls_map[x.lower()] for x in raw][::-1]
-
-    # 2. alt= toàn trang (alt thường chỉ dùng cho kết quả)
-    raw = re.findall(r'alt="(Player|Banker|Tie)"', text)
-    if len(raw) >= 10:
-        return [alt_map[x] for x in raw][::-1]
-
-    # 3. Chuỗi B/P/T liền mạch (Jina text)
-    m2 = re.search(r"([BPT]{20,})", text)
-    if m2:
-        return list(m2.group(1))[::-1]
-
-    raise ValueError(f"Không parse được (len={len(text)}, has_rgrid={bool(m)})")
-
-
-async def fetch_and_parse():
-    errors = []
+# ================== STATE ==================
+def load_state():
     try:
-        html, size = await fetch_direct(TARGET_URL)
-        seq = parse_bead_plate(html)
-        return seq, "direct", size
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        for key in SAVED_KEYS:
+            if key in data:
+                _state[key] = data[key]
+        _state["subscribers"] = set(_state["subscribers"])
+    except FileNotFoundError:
+        pass
     except Exception as e:
-        errors.append(f"direct: {e}")
+        log.warning(f"Không đọc được {STATE_FILE}: {e}")
+    # Người nhận cố định, không mất khi deploy lại
+    for chat_id in os.getenv("TELEGRAM_CHAT_ID", "").split(","):
+        if chat_id.strip().lstrip("-").isdigit():
+            _state["subscribers"].add(int(chat_id))
 
+
+def save_state():
     try:
-        text, size = await fetch_jina(TARGET_URL)
-        seq = parse_bead_plate(text)
-        return seq, "jina", size
+        data = {key: _state[key] for key in SAVED_KEYS}
+        data["subscribers"] = list(data["subscribers"])
+        with open(STATE_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
     except Exception as e:
-        errors.append(f"jina: {e}")
+        log.warning(f"Không ghi được {STATE_FILE}: {e}")
 
-    raise RuntimeError(" | ".join(errors))
+
+# ================== FETCH + PARSE ==================
+CODES = {"Banker": "B", "Player": "P", "Tie": "T"}
+
+
+def parse_primary(data):
+    rounds = []
+    for item in data:
+        d = item.get("data") or {}
+        code = CODES.get((d.get("result") or {}).get("outcome"))
+        if code and d.get("settledAt"):
+            ts = datetime.fromisoformat(d["settledAt"].replace("Z", "+00:00"))
+            rounds.append((int(ts.timestamp()), code))
+    return sorted(rounds)
+
+
+def parse_fallback(data):
+    rounds = []
+    for item in data["rounds"]:
+        code = CODES.get(item.get("sector"))
+        if code:
+            ts = datetime.strptime(item["settled_at"], "%Y-%m-%d %H:%M:%S")
+            rounds.append((int(ts.replace(tzinfo=timezone.utc).timestamp()), code))
+    return sorted(rounds)
+
+
+async def fetch(session, source):
+    url, parse = {
+        "casinoscores": (PRIMARY_URL, parse_primary),
+        "ioscout": (FALLBACK_URL, parse_fallback),
+    }[source]
+    started = time.monotonic()
+    async with session.get(url) as r:
+        r.raise_for_status()
+        body = await r.read()
+    rounds = parse(json.loads(body))
+    if not rounds:
+        raise ValueError("Không có ván nào trong dữ liệu")
+    took = time.monotonic() - started
+    _state["poll_count"] += 1
+    _state["total_bytes"] += len(body)
+    log.info(f"fetch source={source} time={took:.2f}s size={len(body)}B rounds={len(rounds)}")
+    return rounds
+
+
+def new_session():
+    return aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=FETCH_TIMEOUT),
+        headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"},
+    )
 
 
 # ================== PREDICT ==================
@@ -154,75 +152,110 @@ def predict_next(seq):
 
 
 # ================== BROADCAST ==================
-async def broadcast(app, text):
-    for chat_id in list(_state["subscribers"]):
+async def send_one(app, chat_id, text):
+    for attempt in range(1, 4):
         try:
             await app.bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML")
+            return
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+        except TimedOut as e:
+            # Tin có thể đã đến Telegram, gửi lại sẽ bị trùng
+            log.warning(f"Gửi quá hạn {chat_id}: {e}")
+            return
+        except Forbidden:
+            _state["subscribers"].discard(chat_id)
+            save_state()
+            return
+        except NetworkError as e:
+            log.warning(f"Gửi lỗi {chat_id} (lần {attempt}): {e}")
+            await asyncio.sleep(attempt)
         except Exception as e:
             log.warning(f"Gửi lỗi {chat_id}: {e}")
+            return
+    log.error(f"Bỏ tin cho {chat_id} sau 3 lần thử")
 
 
-# ================== MONITOR LOOP ==================
+async def broadcast(app, text):
+    await asyncio.gather(*(send_one(app, c, text) for c in list(_state["subscribers"])))
+
+
+# ================== MONITOR ==================
+def is_seen(ts):
+    # Hai nguồn có thể lệch nhau 1-2s; hai ván thật cách nhau >= 20s
+    return any(abs(ts - seen) <= 3 for seen in _state["seen"])
+
+
+async def process_rounds(app, rounds, source):
+    history = [code for _, code in rounds]
+    _state["history"] = history
+    _state["last_source"] = source
+
+    first_run = not _state["seen"]
+    if first_run:
+        # Lần chạy đầu: coi các ván cũ là đã xử lý, chỉ gửi ván mới nhất
+        _state["seen"] = [ts for ts, _ in rounds[:-1]]
+        _state["last_prediction"] = None
+    cutoff = time.time() - CATCHUP_WINDOW
+
+    for i, (ts, latest) in enumerate(rounds):
+        if is_seen(ts):
+            continue
+        _state["seen"] = sorted(_state["seen"] + [ts])[-200:]
+        if ts < cutoff and not first_run:
+            # Quá cũ để gửi bù; dự đoán đã lưu không còn khớp ván kế tiếp
+            _state["last_prediction"] = None
+            continue
+
+        seq = history[: i + 1]
+        check_line = ""
+        last_pred = _state["last_prediction"]
+        if last_pred:
+            check_line = (
+                f"📊 Dự đoán trước: <b>{last_pred}</b> → "
+                f"Kết quả: <b>{latest}</b> → "
+                f"{'✅ ĐÚNG' if last_pred == latest else '❌ SAI'}\n\n"
+            )
+        pred, conf, reason = predict_next(seq)
+        _state["last_prediction"] = pred
+        _state["last_result"] = latest
+        save_state()   # ghi trước khi gửi để khởi động lại không gửi trùng
+
+        msg = (
+            f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
+            f"Kết quả mới: <b>{latest}</b>\n"
+            f"20 ván: <code>{''.join(seq[-20:])}</code>\n\n"
+            f"{check_line}"
+            f"🎯 <b>Dự đoán ván tới: {pred}</b> ({conf * 100:.1f}%)\n"
+            f"Lý do: {reason}\n\n"
+            f"⚠️ Chỉ là xác suất."
+        )
+        log.info(f"Ván mới: {latest} (source={source}, trễ={time.time() - ts:.1f}s)")
+        await broadcast(app, msg)
+
+
 async def monitor_loop(app):
-    await asyncio.sleep(3)
-    log.info(f"Monitor bắt đầu (interval={POLL_INTERVAL}s)")
-    consecutive_errors = 0
-
-    while True:
-        try:
-            seq, source, size = await fetch_and_parse()
-            consecutive_errors = 0
-            _state["poll_count"] += 1
-            _state["total_bytes"] += size
-
-            if len(seq) < 20:
-                log.warning(f"seq ngắn: {len(seq)}")
-                await asyncio.sleep(POLL_INTERVAL)
-                continue
-
-            sig = "".join(seq[-20:])
-            latest = seq[-1]
-
-            if sig != _state["last_sig"]:
-                _state["last_sig"] = sig
-                _state["last_result"] = latest
-                _state["last_source"] = source
-
-                last_pred = _state["last_prediction"]
-                check_line = ""
-                if last_pred:
-                    correct = (last_pred == latest)
-                    check_line = (
-                        f"📊 Dự đoán trước: <b>{last_pred}</b> → "
-                        f"Kết quả: <b>{latest}</b> → "
-                        f"{'✅ ĐÚNG' if correct else '❌ SAI'}\n\n"
-                    )
-
-                pred, conf, reason = predict_next(seq)
-                _state["last_prediction"] = pred
-
-                last20 = "".join(seq[-20:])
-                msg = (
-                    f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
-                    f"Kết quả mới: <b>{latest}</b>\n"
-                    f"20 ván: <code>{last20}</code>\n\n"
-                    f"{check_line}"
-                    f"🎯 <b>Dự đoán ván tới: {pred}</b> ({conf * 100:.1f}%)\n"
-                    f"Lý do: {reason}\n\n"
-                    f"⚠️ Chỉ là xác suất."
-                )
-                log.info(f"Ván mới: {latest} (source={source}, size={size}B)")
-                await broadcast(app, msg)
-
-        except Exception as e:
-            consecutive_errors += 1
-            log.error(f"monitor error ({consecutive_errors}): {e}")
-            if consecutive_errors > 5:
-                log.warning("Tạm dừng 15s do lỗi liên tục")
-                await asyncio.sleep(15)
-                continue
-
-        await asyncio.sleep(POLL_INTERVAL)
+    log.info(f"Monitor bắt đầu (interval={POLL_INTERVAL}s, state={STATE_FILE})")
+    errors = 0
+    async with new_session() as session:
+        while True:
+            started = time.monotonic()
+            try:
+                try:
+                    rounds, source = await fetch(session, "casinoscores"), "casinoscores"
+                    errors = 0
+                except Exception as e:
+                    errors += 1
+                    log.warning(f"fetch source=casinoscores lỗi ({errors}): {type(e).__name__} {e}")
+                    if errors < 3:
+                        raise
+                    rounds, source = await fetch(session, "ioscout"), "ioscout"
+                await process_rounds(app, rounds, source)
+            except Exception as e:
+                log.error(f"monitor: {type(e).__name__} {e}")
+            # Backoff tối đa 10s; ván lỡ trong lúc lỗi được gửi bù
+            delay = min(POLL_INTERVAL * max(1, errors), 10)
+            await asyncio.sleep(max(0.2, delay - (time.monotonic() - started)))
 
 
 # ================== HANDLERS ==================
@@ -233,13 +266,15 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/unsubscribe — Tắt thông báo\n"
         "/predict — Dự đoán thủ công\n"
         "/status — Xem trạng thái\n"
-        "/debug — Xem cấu trúc HTML",
+        "/debug — Kiểm tra nguồn dữ liệu\n\n"
+        f"Chat ID: <code>{update.effective_chat.id}</code>",
         parse_mode="HTML",
     )
 
 
 async def cmd_subscribe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _state["subscribers"].add(update.effective_chat.id)
+    save_state()
     await update.message.reply_text(
         "✅ Đã bật thông báo tự động.\n"
         f"Bot kiểm tra mỗi {POLL_INTERVAL:.0f}s, sẽ gửi ngay khi có ván mới."
@@ -248,29 +283,24 @@ async def cmd_subscribe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_unsubscribe(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     _state["subscribers"].discard(update.effective_chat.id)
+    save_state()
     await update.message.reply_text("🔕 Đã tắt thông báo.")
 
 
 async def cmd_predict(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    try:
-        seq, source, size = await fetch_and_parse()
-        if not seq:
-            await update.message.reply_text("Không có dữ liệu.")
-            return
-        latest = seq[-1]
-        pred, conf, reason = predict_next(seq)
-        last20 = "".join(seq[-20:])
-        await update.message.reply_text(
-            f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
-            f"Kết quả mới: <b>{latest}</b>\n"
-            f"20 ván: <code>{last20}</code>\n\n"
-            f"🎯 <b>Dự đoán: {pred}</b> ({conf * 100:.1f}%)\n"
-            f"Lý do: {reason}",
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        safe = str(e).replace("<", "&lt;").replace(">", "&gt;")
-        await update.message.reply_text(f"❌ {safe}")
+    seq = _state["history"]
+    if not seq:
+        await update.message.reply_text("Không có dữ liệu.")
+        return
+    pred, conf, reason = predict_next(seq)
+    await update.message.reply_text(
+        f"🎰 <b>{TABLE_NAME}</b>  <i>({_state['last_source']})</i>\n"
+        f"Kết quả mới: <b>{seq[-1]}</b>\n"
+        f"20 ván: <code>{''.join(seq[-20:])}</code>\n\n"
+        f"🎯 <b>Dự đoán: {pred}</b> ({conf * 100:.1f}%)\n"
+        f"Lý do: {reason}",
+        parse_mode="HTML",
+    )
 
 
 async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -292,42 +322,57 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_debug(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    try:
-        html, size = await fetch_direct(TARGET_URL)
-        info = (
-            f"direct OK: {size}B\n"
-            f"has_rgrid: {'rgrid' in html}\n"
-            f'has_alt_Banker: {"alt=\"Banker\"" in html}\n'
-            f"has_Bead: {'bead plate' in html.lower()}\n"
-            f"curl_cffi: {HAS_CURL}\n"
-        )
-        preview = html[:1200].replace("<", "&lt;").replace(">", "&gt;")
-        await update.message.reply_text(
-            f"<b>Debug direct:</b>\n<pre>{info}</pre>\n"
-            f"<b>Preview:</b>\n<pre>{preview}</pre>",
-            parse_mode="HTML",
-        )
-    except Exception as e:
-        safe = str(e).replace("<", "&lt;").replace(">", "&gt;")
-        await update.message.reply_text(f"❌ direct: {safe}")
+    lines = []
+    async with new_session() as session:
+        for source in ("casinoscores", "ioscout"):
+            started = time.monotonic()
+            try:
+                rounds = await fetch(session, source)
+                lines.append(
+                    f"{source}: OK {time.monotonic() - started:.2f}s, "
+                    f"ván cuối cách đây {time.time() - rounds[-1][0]:.0f}s"
+                )
+            except Exception as e:
+                lines.append(f"{source}: lỗi {type(e).__name__} {e}")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    log.error(f"telegram: {type(ctx.error).__name__} {ctx.error}")
 
 
 # ================== MAIN ==================
+async def start_monitor(app):
+    app.bot_data["monitor"] = asyncio.create_task(monitor_loop(app))
+
+
+async def stop_monitor(app):
+    app.bot_data["monitor"].cancel()
+
+
 def main():
-    log.info(f"curl_cffi available: {HAS_CURL}")
-    app = Application.builder().token(TOKEN).build()
+    load_state()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(start_monitor)
+        .post_stop(stop_monitor)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe))
     app.add_handler(CommandHandler("predict", cmd_predict))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("debug", cmd_debug))
-
-    loop = asyncio.get_event_loop()
-    loop.create_task(monitor_loop(app))
+    app.add_error_handler(on_error)
 
     log.info(f"Bot chạy (poll {POLL_INTERVAL}s)...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+        bootstrap_retries=-1,
+    )
 
 
 if __name__ == "__main__":
