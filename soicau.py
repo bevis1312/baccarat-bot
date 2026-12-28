@@ -12,6 +12,7 @@ from functools import lru_cache
 
 WEIGHT_WINDOW = 20      # số ván gần nhất dùng để chấm điểm từng công thức
 MAX_HOLD = 3            # số ván liền tối đa giữ một cửa khi không có bệt
+PRIOR = 0.02            # điểm đệm: ít công thức có tín hiệu thì độ tự tin nằm gần 50
 
 
 def other(side):
@@ -246,7 +247,7 @@ FORMULAS = [
     ("Cầu bệt", cau_bet),
     ("Bẻ bệt", cau_be_bet),
     *[
-        ("Cầu " + "-".join(map(str, p)), cau_nhip(p))
+        ("Cầu " + "-".join(map(str, p * 2 if len(p) == 1 else p)), cau_nhip(p))
         for p in ((1,), (2,), (3,), (4,), (1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4),
                   (1, 1, 2), (1, 2, 2), (1, 1, 3), (1, 3, 3), (1, 2, 3), (2, 2, 3))
     ],
@@ -301,13 +302,20 @@ def should_switch(road, pick, picks):
     return None
 
 
+def level(confidence):
+    return "CAO" if confidence >= 80 else "VỪA" if confidence >= 60 else "THẤP"
+
+
 def predict(seq, picks=()):
-    """Trả về (cửa dự đoán, lý do)."""
+    """
+    Trả về (cửa dự đoán, lý do, độ tự tin 0-100).
+    Độ tự tin là phần điểm phiếu đứng về cửa được chọn, KHÔNG phải xác suất thắng.
+    """
     road = "".join(r for r in seq if r != "T")
     votes = [v for v in analyse(seq) if v[1]]
     if not votes:
         pick = other(road[-1]) if road else "B"
-        return pick, "Chưa đủ dữ liệu soi cầu"
+        return pick, "Chưa đủ dữ liệu soi cầu", 50
     power = {"B": 0.0, "P": 0.0}
     backers = {"B": [], "P": []}
     for name, pick, hit, total in votes:
@@ -322,6 +330,7 @@ def predict(seq, picks=()):
     switch = should_switch(road, pick, list(picks))
     if switch:
         pick = other(pick)
+    confidence = round((power[pick] + PRIOR) / (power["B"] + power["P"] + 2 * PRIOR) * 100)
     best = ", ".join(
         f"{name} (đúng {hit}/{total})" if total else name
         for _, name, hit, total in sorted(backers[pick], reverse=True)[:3]
@@ -329,4 +338,4 @@ def predict(seq, picks=()):
     reason = f"{len(backers['B'])} công thức chọn B, {len(backers['P'])} chọn P"
     if switch:
         reason = f"Đổi sang {pick} vì {switch}. {reason}"
-    return pick, reason + (f". Mạnh nhất phe {pick}: {best}" if best else "")
+    return pick, reason + (f". Mạnh nhất phe {pick}: {best}" if best else ""), confidence
