@@ -54,6 +54,8 @@ _state = {
     "last_result": None,
     "last_prediction": None,
     "last_reason": "",
+    "last_conf": None,         # độ tự tin (0-100) của dự đoán gần nhất
+    "levels": {},              # đúng/tổng theo mức tự tin, tính từ lúc bot chạy
     "picks": [],               # các dự đoán đã gửi gần đây, cũ -> mới
     "last_source": None,
     "subscribers": set(),
@@ -62,11 +64,12 @@ _state = {
 }
 SAVED_KEYS = (
     "seen", "last_result", "last_prediction", "subscribers",
-    "history", "history_ts", "picks", "last_reason", "round_no", "round_code", "wins", "losses", "recent",
+    "history", "history_ts", "picks", "last_reason", "last_conf", "levels", "round_no", "round_code", "wins", "losses", "recent",
 )
 HISTORY_LIMIT = 500
-# Xác suất thật của Baccarat (8 bộ bài), không đổi theo cầu
-ODDS = {"B": 45.9, "P": 44.6}
+# [đúng, tổng] theo mức tự tin: chạy lại soicau.predict trên 8880 ván thật
+# Speed Baccarat A (25-28/12/2026). Đổi công thức thì phải tính lại.
+BASE_LEVELS = {"THẤP": [1173, 2339], "VỪA": [1545, 3075], "CAO": [1295, 2555]}
 
 
 # ================== STATE ==================
@@ -159,34 +162,45 @@ def add_history(ts, code):
     _state["history_ts"] = ts
 
 
+def level_line(conf):
+    name = soicau.level(conf)
+    hit, total = (a + b for a, b in zip(BASE_LEVELS[name], _state["levels"].get(name, [0, 0])))
+    filled = round(conf / 10)
+    return (
+        f"🔥 <b>Độ tự tin: {conf}% ({name})</b> {'▰' * filled}{'▱' * (10 - filled)}\n"
+        f"📈 Thực tế mức {name}: đúng <b>{hit / total * 100:.1f}%</b> ({hit}/{total} ván)"
+    )
+
+
 def rate_line():
     total = _state["wins"] + _state["losses"]
     if not total:
-        return "🏆 TỈ LỆ THẮNG: chưa có ván nào để tính"
+        return "🏆 Thành tích: chưa có ván nào để tính"
     recent = _state["recent"]
     return (
-        f"🏆 TỈ LỆ THẮNG: <b>{_state['wins'] / total * 100:.1f}%</b> "
-        f"(đúng {_state['wins']}/{total}, không tính hòa)\n"
+        f"🏆 Thành tích: đúng {_state['wins']}/{total} "
+        f"({_state['wins'] / total * 100:.1f}%, không tính hòa)\n"
         f"{len(recent)} ván gần nhất: đúng {sum(recent)}/{len(recent)}"
     )
 
 
 def build_message(source, check_line=""):
     seq = _state["history"]
-    pred, reason = _state["last_prediction"], _state["last_reason"]
-    if not pred or not reason:
-        pred, reason = soicau.predict(seq, _state["picks"])
+    pred, reason, conf = _state["last_prediction"], _state["last_reason"], _state["last_conf"]
+    if not pred or not reason or conf is None:
+        pred, reason, conf = soicau.predict(seq, _state["picks"])
     code = f" ({_state['round_code']})" if _state["round_code"] else ""
     return (
         f"🎰 <b>{TABLE_NAME}</b>  <i>({source})</i>\n"
         f"Kết quả mới: <b>{seq[-1]}</b> - MÃ VÁN HIỆN TẠI: <b>#{_state['round_no']}</b>{code}\n"
         f"20 ván: <code>{''.join(seq[-20:])}</code>\n\n"
         f"{check_line}"
-        f"{rate_line()}\n\n"
-        f"🎯 <b>Dự đoán ván tới: {pred} ({ODDS[pred]}%)</b> - MÃ VÁN TIẾP THEO: "
+        f"🎯 <b>Dự đoán ván tới: {pred}</b> - MÃ VÁN TIẾP THEO: "
         f"<b>#{_state['round_no'] + 1}</b>\n"
+        f"{level_line(conf)}\n"
         f"Lý do: {reason}\n\n"
-        f"⚠️ % là xác suất thật của cửa đó; soi cầu không làm tăng được."
+        f"{rate_line()}\n"
+        f"⚠️ Độ tự tin là mức các công thức đồng ý với nhau, không phải xác suất thắng."
     )
 
 
@@ -260,13 +274,17 @@ async def process_rounds(app, rounds, source):
                 won = last_pred == latest
                 _state["wins" if won else "losses"] += 1
                 _state["recent"] = (_state["recent"] + [int(won)])[-20:]
+                if _state["last_conf"] is not None:
+                    name = soicau.level(_state["last_conf"])
+                    hit, total = _state["levels"].get(name, [0, 0])
+                    _state["levels"][name] = [hit + won, total + 1]
                 verdict = "✅ ĐÚNG" if won else "❌ SAI"
             check_line = (
                 f"📊 Dự đoán trước: <b>{last_pred}</b> → "
-                f"Kết quả: <b>{latest}</b> → {verdict}\n"
+                f"Kết quả: <b>{latest}</b> → {verdict}\n\n"
             )
-        pred, reason = soicau.predict(_state["history"], _state["picks"])
-        _state["last_prediction"], _state["last_reason"] = pred, reason
+        pred, reason, conf = soicau.predict(_state["history"], _state["picks"])
+        _state["last_prediction"], _state["last_reason"], _state["last_conf"] = pred, reason, conf
         _state["picks"] = (_state["picks"] + [pred])[-10:]
         _state["last_result"] = latest
         msg = build_message(source, check_line)
