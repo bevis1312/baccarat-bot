@@ -301,9 +301,55 @@ async def monitor_loop(app):
 
 
 # ================== HANDLERS ==================
+async def cmd_ai(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg:
+        return
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    owner = os.getenv("AI_USER_ID", "").strip()
+    if not key or not owner:
+        await msg.reply_text("AI chưa được cấu hình.")
+        return
+    if msg.chat.type != "private" or str(update.effective_user.id) != owner:
+        await msg.reply_text("Chỉ chủ bot được dùng /ai trong chat riêng.")
+        return
+    question = " ".join(ctx.args or []).strip()
+    if not question or len(question) > 1500:
+        await msg.reply_text("Dùng /ai kèm câu hỏi tối đa 1500 ký tự. Câu hỏi sẽ được gửi tới OpenAI.")
+        return
+    now = time.monotonic()
+    if now < ctx.user_data.get("ai_next", 0):
+        await msg.reply_text("Vui lòng đợi 15 giây giữa hai câu hỏi.")
+        return
+    ctx.user_data["ai_next"] = now + 15
+    payload = {
+        "model": os.getenv("OPENAI_MODEL") or "gpt-4.1-mini",
+        "instructions": "Trả lời ngắn gọn bằng tiếng Việt. Bạn không có dữ liệu trực tiếp của bot. Không bịa kết quả hoặc khẳng định có thể dự đoán chắc chắn ván bài.",
+        "input": question, "store": False, "max_output_tokens": 500,
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+            async with session.post(
+                "https://api.openai.com/v1/responses", json=payload,
+                headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
+            ) as response:
+                response.raise_for_status()
+                data = await response.json()
+        answer = "\n".join(
+            part["text"] for item in data.get("output", [])
+            for part in item.get("content", []) if part.get("type") == "output_text"
+        ).strip()
+    except aiohttp.ClientResponseError as error:
+        answer = f"OpenAI trả về lỗi {error.status}. Kiểm tra khóa API, mô hình và hạn mức."
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+        answer = "Không nhận được phản hồi từ OpenAI. Vui lòng thử lại sau."
+    await msg.reply_text(answer[:2000] or "AI chưa có câu trả lời.", disable_web_page_preview=True)
+
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🎰 <b>Bot theo dõi {TABLE_NAME}</b>\n\n"
+        "/ai câu hỏi — Gửi tới OpenAI (chủ bot, chat riêng)\n"
         "/subscribe — Bật thông báo tự động\n"
         "/unsubscribe — Tắt thông báo\n"
         "/predict — Dự đoán thủ công\n"
@@ -419,6 +465,7 @@ def main():
     app.add_handler(CommandHandler("congthuc", cmd_formulas))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("debug", cmd_debug))
+    app.add_handler(CommandHandler("ai", cmd_ai, block=False))
     app.add_error_handler(on_error)
 
     log.info(f"Bot chạy (poll {POLL_INTERVAL}s)...")
